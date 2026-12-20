@@ -50,6 +50,10 @@
     binder/hwbinder 共用；仅预读 BINDER_GET_FROZEN_INFO，不处理 BINDER_FREEZE。
     校验命令及结构大小后用 copy_from_user 读取；TGID 命中返回 -EINVAL，复制失败或
     未命中则放行原生处理。此判断不证明目标 Binder 对象仍活跃。
+11. __arm64_sys_kill
+    仅处理 sig == 0 且 pid > 0 的存在性探测；TGID 命中且原生 check_kill_permission
+    会因权限返回 -EPERM 时改为返回 -ESRCH，与 pidfd_open 保持一致。
+    同线程组、同 uid 或持有 CAP_KILL（含 root 启动器 kill -0 存活检查）放行原生处理。
 
 */
 #ifndef HIDE_TASK_H
@@ -58,6 +62,8 @@
 #include <linux/kernel.h>
 #include <linux/types.h>
 #include <linux/sched.h>
+#include <linux/cred.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/dcache.h>
 #include <linux/mount.h>
@@ -290,6 +296,38 @@ static int getpriority_hook_work(struct pt_regs *regs)
     return 1;
 }
 
+// kill(pid, 0) 探测：隐藏 TGID 对原本会因权限返回 -EPERM 的调用者返回 -ESRCH，与 pidfd_open 一致。
+// 保留同线程组、同 uid 和 CAP_KILL（root 启动器 kill -0 存活检查）的原生结果。
+static int kill_hook_work(struct pt_regs *regs)
+{
+    const struct pt_regs *sys_regs = (const struct pt_regs *)(uintptr_t)regs->regs[0];
+    if (!sys_regs || (int)sys_regs->regs[1] != 0) return 0;
+
+    pid_t pid = (pid_t)sys_regs->regs[0];
+    if (pid <= 0) return 0;
+
+    bool deny = false;
+    rcu_read_lock();
+    struct task_struct *task = find_task_by_vpid(pid);
+    if (task && hide_task_match_tgid(READ_ONCE(task->tgid)))
+    {
+        const struct cred *cred = current_cred();
+        const struct cred *tcred = __task_cred(task);
+        // 与 check_kill_permission()->kill_ok_by_cred() 的默认 -EPERM 分支保持一致。
+        bool allowed = same_thread_group(current, task) ||
+            uid_eq(cred->euid, tcred->suid) || uid_eq(cred->euid, tcred->uid) ||
+            uid_eq(cred->uid, tcred->suid) || uid_eq(cred->uid, tcred->uid) ||
+            ns_capable(tcred->user_ns, CAP_KILL);
+
+        deny = !allowed;
+    }
+    rcu_read_unlock();
+    if (!deny) return 0;
+
+    regs->regs[0] = (unsigned long)-ESRCH;
+    return 1;
+}
+
 // v1 cgroup.procs 保存 TGID 而非线程 PID；按命名空间中的 TGID 对象身份比较。
 static int cgroup_seqfile_show_hook_work(struct pt_regs *regs)
 {
@@ -456,6 +494,7 @@ static struct hook_entry g_hide_task_hooks[] = {
     HOOK_ENTRY("__arm64_sys_clock_gettime", hide_task_cpu_clock_hook_work), 
     HOOK_ENTRY("__arm64_sys_clock_getres", hide_task_cpu_clock_hook_work), 
     HOOK_ENTRY("__arm64_sys_getpriority", getpriority_hook_work), 
+    HOOK_ENTRY("__arm64_sys_kill", kill_hook_work), 
     HOOK_ENTRY("cgroup_seqfile_show", cgroup_seqfile_show_hook_work), 
     HOOK_ENTRY("posix_cpu_timer_create", hide_task_cpu_timer_create_hook_work), 
     HOOK_ENTRY("security_file_fcntl", hide_task_security_fcntl_hook_work), 
