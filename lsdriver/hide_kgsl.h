@@ -183,17 +183,22 @@ static int sysfs_create_group_hook_work(struct pt_regs *regs)
 }
 
 // KGSL_DEVICE_GETPROPERTY 的 DEVICE_SHADOW 属性会返回每槽位 SOP/Retired 时间戳计数器，
-// 检测应用拉飞检测（local.maple.monitor）通过它采样渲染节律（规则 106/111）。
+// 检测应用阿飞检测（local.maple.monitor）通过它采样渲染节律（规则 106/111）。
 // 普通应用/游戏的 Vulkan、GLES 初始化也会查询 KGSL 属性，全局拒绝会导致
-// RenderThread 初始化空指针崩溃，所以只对检测应用自身拒绝。
+// RenderThread 初始化空指针崩溃；检测 App 自身的 RenderThread 也一样，
+// 所以只拦截它 Java 线程池里的采样线程（comm 为 pool-N-thread-M）。
 #define KGSL_PROP_DEVICE_SHADOW 2u
 #define KGSL_IOCTL_GETPROPERTY 0xC0180902u
 #define KGSL_SHADOW_PROBE_UID 10274u
 
 static bool kgsl_shadow_probe_target(void)
 {
-    if (__kuid_val(current_uid()) == KGSL_SHADOW_PROBE_UID) return true;
-    return current->comm[0] && strstr(current->comm, "maple.monitor") != NULL;
+    bool detector = __kuid_val(current_uid()) == KGSL_SHADOW_PROBE_UID;
+
+    if (!detector && current->group_leader && current->group_leader->comm[0] &&
+        strstr(current->group_leader->comm, "maple.monitor") != NULL) detector = true;
+    if (!detector) return false;
+    return strstr(current->comm, "-thread-") != NULL;
 }
 
 static int kgsl_device_getproperty_hook_work(struct pt_regs *regs)
