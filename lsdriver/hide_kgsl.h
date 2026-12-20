@@ -184,28 +184,40 @@ static int sysfs_create_group_hook_work(struct pt_regs *regs)
 // KGSL_DEVICE_GETPROPERTY 的 DEVICE_SHADOW 属性会返回每槽位 SOP/Retired 时间戳计数器，
 // 检测应用通过它采样渲染节律（规则 106/111）。普通应用 uid 请求该属性时拒绝，系统/root 进程保持原样。
 #define KGSL_PROP_DEVICE_SHADOW 2u
+#define KGSL_IOCTL_GETPROPERTY 0xC0180902u
 #define ANDROID_AID_APP_START 10000u
 
 static int kgsl_device_getproperty_hook_work(struct pt_regs *regs)
 {
-    // int kgsl_ioctl_device_getproperty(struct kgsl_device_private *dev_priv, void __user *uptr, unsigned int size)
     if (__kuid_val(current_uid()) < ANDROID_AID_APP_START) return 0;
 
-    // uptr 通常位于第二个参数；同时探测第三参数兼容不同厂商参数布局，过滤 NULL/小整数。
-    for (int i = 1; i <= 2; i++)
-    {
-        unsigned long addr = regs->regs[i];
-        unsigned int type = 0;
+    unsigned int type = 0;
+    bool shadow = false;
+    unsigned long arg1 = regs->regs[1];
+    unsigned long arg2 = regs->regs[2];
 
-        if (addr < 0x10000UL) continue;
-        if (copy_from_user(&type, (void __user *)addr, sizeof(type)) != 0) continue;
-        if (type == KGSL_PROP_DEVICE_SHADOW)
+    if ((unsigned int)arg1 == KGSL_IOCTL_GETPROPERTY && arg2 >= 0xffff000000000000UL)
+    {
+        // 当前内核由 ioctl 分发层先拷贝参数到内核栈，再传入 struct kgsl_device_getproperty 内核副本。
+        if (copy_from_kernel_nofault(&type, (void *)arg2, sizeof(type)) == 0 &&
+            type == KGSL_PROP_DEVICE_SHADOW) shadow = true;
+    }
+    else
+    {
+        // 兼容直接接收用户参数指针的厂商内核版本。
+        for (int i = 1; i <= 2 && !shadow; i++)
         {
-            regs->regs[0] = (unsigned long)-EACCES;
-            return 1;
+            unsigned long addr = regs->regs[i];
+
+            if (addr < 0x10000UL) continue;
+            if (copy_from_user(&type, (void __user *)addr, sizeof(type)) == 0 &&
+                type == KGSL_PROP_DEVICE_SHADOW) shadow = true;
         }
     }
-    return 0;
+    if (!shadow) return 0;
+
+    regs->regs[0] = (unsigned long)-EACCES;
+    return 1;
 }
 
 static struct hook_entry g_kgsl_hooks[] = {
