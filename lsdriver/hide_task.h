@@ -54,6 +54,10 @@
     仅处理 sig == 0 且 pid > 0 的存在性探测；TGID 命中且原生 check_kill_permission
     会因权限返回 -EPERM 时改为返回 -ESRCH，与 pidfd_open 保持一致。
     同线程组、同 uid 或持有 CAP_KILL（含 root 启动器 kill -0 存活检查）放行原生处理。
+12. __arm64_sys_sched_getattr
+    仅处理 pid > 0 且命中隐藏 TGID 的查询；对非同线程组、非同 uid 的调用者返回 -ESRCH，
+    与 kill/pidfd_open 的“不存在”语义一致，避免检测器看到 sched_getattr EACCES +
+    kill ESRCH + CPU 时钟 EINVAL 的跨接口不一致组合；同线程组或同 uid 放行原生处理。
 
 */
 #ifndef HIDE_TASK_H
@@ -328,6 +332,36 @@ static int kill_hook_work(struct pt_regs *regs)
     return 1;
 }
 
+// sched_getattr(pid, ...)：隐藏 TGID 对非同线程组、非同 uid 的调用者返回 -ESRCH，
+// 与 kill/pidfd_open 的“不存在”语义一致；同线程组或同 uid 保留原生结果。
+static int sched_getattr_hook_work(struct pt_regs *regs)
+{
+    const struct pt_regs *sys_regs = (const struct pt_regs *)(uintptr_t)regs->regs[0];
+    if (!sys_regs) return 0;
+
+    pid_t pid = (pid_t)sys_regs->regs[0];
+    if (pid <= 0) return 0;
+
+    bool deny = false;
+    rcu_read_lock();
+    struct task_struct *task = find_task_by_vpid(pid);
+    if (task && hide_task_match_tgid(READ_ONCE(task->tgid)))
+    {
+        const struct cred *cred = current_cred();
+        const struct cred *tcred = __task_cred(task);
+        bool allowed = same_thread_group(current, task) ||
+            uid_eq(cred->euid, tcred->suid) || uid_eq(cred->euid, tcred->uid) ||
+            uid_eq(cred->uid, tcred->suid) || uid_eq(cred->uid, tcred->uid);
+
+        deny = !allowed;
+    }
+    rcu_read_unlock();
+    if (!deny) return 0;
+
+    regs->regs[0] = (unsigned long)-ESRCH;
+    return 1;
+}
+
 // v1 cgroup.procs 保存 TGID 而非线程 PID；按命名空间中的 TGID 对象身份比较。
 static int cgroup_seqfile_show_hook_work(struct pt_regs *regs)
 {
@@ -495,6 +529,7 @@ static struct hook_entry g_hide_task_hooks[] = {
     HOOK_ENTRY("__arm64_sys_clock_getres", hide_task_cpu_clock_hook_work), 
     HOOK_ENTRY("__arm64_sys_getpriority", getpriority_hook_work), 
     HOOK_ENTRY("__arm64_sys_kill", kill_hook_work), 
+    HOOK_ENTRY("__arm64_sys_sched_getattr", sched_getattr_hook_work), 
     HOOK_ENTRY("cgroup_seqfile_show", cgroup_seqfile_show_hook_work), 
     HOOK_ENTRY("posix_cpu_timer_create", hide_task_cpu_timer_create_hook_work), 
     HOOK_ENTRY("security_file_fcntl", hide_task_security_fcntl_hook_work), 
