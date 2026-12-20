@@ -8,6 +8,7 @@
 #include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 
@@ -182,14 +183,22 @@ static int sysfs_create_group_hook_work(struct pt_regs *regs)
 }
 
 // KGSL_DEVICE_GETPROPERTY 的 DEVICE_SHADOW 属性会返回每槽位 SOP/Retired 时间戳计数器，
-// 检测应用通过它采样渲染节律（规则 106/111）。普通应用 uid 请求该属性时拒绝，系统/root 进程保持原样。
+// 检测应用拉飞检测（local.maple.monitor）通过它采样渲染节律（规则 106/111）。
+// 普通应用/游戏的 Vulkan、GLES 初始化也会查询 KGSL 属性，全局拒绝会导致
+// RenderThread 初始化空指针崩溃，所以只对检测应用自身拒绝。
 #define KGSL_PROP_DEVICE_SHADOW 2u
 #define KGSL_IOCTL_GETPROPERTY 0xC0180902u
-#define ANDROID_AID_APP_START 10000u
+#define KGSL_SHADOW_PROBE_UID 10274u
+
+static bool kgsl_shadow_probe_target(void)
+{
+    if (__kuid_val(current_uid()) == KGSL_SHADOW_PROBE_UID) return true;
+    return current->comm[0] && strstr(current->comm, "maple.monitor") != NULL;
+}
 
 static int kgsl_device_getproperty_hook_work(struct pt_regs *regs)
 {
-    if (__kuid_val(current_uid()) < ANDROID_AID_APP_START) return 0;
+    if (!kgsl_shadow_probe_target()) return 0;
 
     unsigned int type = 0;
     bool shadow = false;
