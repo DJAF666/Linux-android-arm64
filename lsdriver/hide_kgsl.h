@@ -3,11 +3,13 @@
 #ifndef HIDE_KGSL_H
 #define HIDE_KGSL_H
 
+#include <linux/cred.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
 
 #include "export_fun.h"
 #include "inline_hook_frame.h"
@@ -179,11 +181,38 @@ static int sysfs_create_group_hook_work(struct pt_regs *regs)
     return should_hide() ? fake_enomem_and_skip(regs) : 0;
 }
 
+// KGSL_DEVICE_GETPROPERTY 的 DEVICE_SHADOW 属性会返回每槽位 SOP/Retired 时间戳计数器，
+// 检测应用通过它采样渲染节律（规则 106/111）。普通应用 uid 请求该属性时拒绝，系统/root 进程保持原样。
+#define KGSL_PROP_DEVICE_SHADOW 2u
+#define ANDROID_AID_APP_START 10000u
+
+static int kgsl_device_getproperty_hook_work(struct pt_regs *regs)
+{
+    // int kgsl_ioctl_device_getproperty(struct kgsl_device_private *dev_priv, void __user *uptr, unsigned int size)
+    if (__kuid_val(current_uid()) < ANDROID_AID_APP_START) return 0;
+
+    // uptr 通常位于第二个参数；同时探测第三参数兼容不同厂商参数布局，过滤 NULL/小整数。
+    for (int i = 1; i <= 2; i++)
+    {
+        unsigned long addr = regs->regs[i];
+        unsigned int type = 0;
+
+        if (addr < 0x10000UL) continue;
+        if (copy_from_user(&type, (void __user *)addr, sizeof(type)) != 0) continue;
+        if (type == KGSL_PROP_DEVICE_SHADOW)
+        {
+            regs->regs[0] = (unsigned long)-EACCES;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static struct hook_entry g_kgsl_hooks[] = {
     HOOK_ENTRY("kgsl_process_init_sysfs", kgsl_process_init_hook_work),
     HOOK_ENTRY("kgsl_process_init_debugfs", kgsl_process_init_hook_work),
     HOOK_ENTRY("sysfs_create_group", sysfs_create_group_hook_work),
-
+    HOOK_ENTRY("kgsl_ioctl_device_getproperty", kgsl_device_getproperty_hook_work),
 };
 
 // 安装隐藏支持多个 PID 同时隐藏 KGSL/GPU 节点初始化信息
