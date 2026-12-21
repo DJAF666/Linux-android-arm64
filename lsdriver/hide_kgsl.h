@@ -197,8 +197,15 @@ static bool kgsl_shadow_probe_target(void)
 
     if (!detector && current->group_leader && current->group_leader->comm[0] &&
         strstr(current->group_leader->comm, "maple.monitor") != NULL) detector = true;
-    if (!detector) return false;
-    return strstr(current->comm, "-thread-") != NULL;
+    if (detector) return strstr(current->comm, "-thread-") != NULL;
+
+    // Maple 3.7.0 正式版的实时采样线程 comm 截断为 maple-realtime-，
+    // 它通过 KGSL DEVICE_SHADOW 统计各渲染槽位并触发 #106/#111；只拦截
+    // 该采样线程，保留同进程 RenderThread 的正常 Vulkan 初始化属性查询。
+    if (current->comm[0] && strstr(current->comm, "maple-realtime") != NULL &&
+        current->group_leader && current->group_leader->comm[0] &&
+        strstr(current->group_leader->comm, "maple.detect") != NULL) return true;
+    return false;
 }
 
 static int kgsl_device_getproperty_hook_work(struct pt_regs *regs)
