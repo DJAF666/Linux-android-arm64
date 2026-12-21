@@ -10,6 +10,7 @@
 #include <linux/kthread.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
@@ -89,8 +90,9 @@ struct task_struct *volatile ls_process_task = 0;
 
 static int DispatchThreadFunction(void *data)
 {
-    // 自旋计数器：用来记录我们空转了多久
-    int spin_count = 0;
+    // 自旋窗口用墙钟时间控制：快设备上 5000 次原子读只有几微秒，
+    // 会在同一数据帧的连续小读之间过早睡眠，拖慢每次读取。
+    u64 spin_started_ns = 0;
     while (dispatch_thread_task)
     {
         if (ls_process_task)
@@ -108,8 +110,8 @@ static int DispatchThreadFunction(void *data)
             */
             if (__atomic_load_n(&req->kernel, __ATOMIC_ACQUIRE)) // 确实有任务
             {
-                // 有活干，重置计数器
-                spin_count = 0;
+                // 有活干，重置自旋窗口
+                spin_started_ns = 0;
 
                 //__ATOMIC_RELAXED标志在ARM下编译出来的就是普通的LDR和STR了，各种场景下汇编看了多次了
                 __atomic_store_n(&req->kernel, 0, __ATOMIC_RELAXED); // 清除请求标志
@@ -202,21 +204,16 @@ static int DispatchThreadFunction(void *data)
             }
             else
             {
-                // 暂时没活干
-
-                // 策略：前 5000 次循环死等（极速响应），超过后才睡觉
-                if (spin_count < 5000)
+                // 暂时没活干：连续 250us 内保持自旋，覆盖同一数据帧内的
+                // 多次小读间隔；超过后短暂睡眠等待下一次请求。
+                if (spin_started_ns == 0)
                 {
-                    spin_count++;
-                    //cpu_relax(); // arm64下yield等同于nop
+                    spin_started_ns = ktime_get_ns();
                 }
-                else
+                else if (ktime_get_ns() - spin_started_ns >= 250000ULL)
                 {
-                    // 既不占 CPU，也能快速醒来
-                    usleep_range(50, 100);
-
-                    // 这里不要重置 spin_count，
-                    // 保持睡眠状态直到下一个任务到来，做到了有任务超高性能响应，没任务超低消耗;
+                    // 既不占 CPU，也能在几十微秒内醒来
+                    usleep_range(20, 40);
                 }
             }
         }
