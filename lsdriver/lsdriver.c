@@ -127,6 +127,9 @@ static int DispatchThreadFunction(void *data)
                 case request_op_vmem_info:
                     __atomic_store_n(&req->status, virtual_memory_enum(req->tgid, &req->vmem_info), __ATOMIC_RELAXED);
                     break;
+                case request_op_vmem_read_batch:
+                    __atomic_store_n(&req->status, virtual_memory_read_batch(req->tgid, &req->vmem_batch), __ATOMIC_RELAXED);
+                    break;
                 case request_op_touch_init:
                     __atomic_store_n(&req->status, v_touch_init(req->vinput_info.request_virtual_slots, &req->vinput_info.POSITION_X, &req->vinput_info.POSITION_Y), __ATOMIC_RELAXED);
                     break;
@@ -628,12 +631,13 @@ static int __init lsdriver_init(void)
     //     goto fail;
     // }
 
-    //暂时不用，用户态可以处理
+    // proc_create_data 可能已被其他内核模块 inline hook（入口为跳板），
+    // 此时无法再安装 proc 屏蔽 hook；该功能不影响进程隐藏与内存读写，降级继续加载。
     status = proc_create_block_init();
     if (status < 0)
     {
-        ls_log_always_tag("core", "初始化 proc 屏蔽 hook 失败，错误码: %d\n", status);
-        goto fail;
+        ls_log_always_tag("core", "初始化 proc 屏蔽 hook 失败，错误码: %d，已跳过该功能\n", status);
+        status = 0;
     }
 
     connect_thread_task = kthread_create(ConnectThreadFunction, NULL, "ext4-rsv-conver");

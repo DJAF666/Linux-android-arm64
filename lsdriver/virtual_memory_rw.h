@@ -558,4 +558,35 @@ static int virtual_memory_rw(enum request_op op, pid_t pid, uint64_t vaddr, void
     return (bytes_done == 0) ? status : (int)bytes_done;
 }
 
+// 批量读：一次请求内逐项读取目标进程的多段内存，避免每段读都做一次原子握手与调度唤醒。
+static int virtual_memory_read_batch(pid_t pid, struct vmem_batch *batch)
+{
+    uint32_t count;
+    uint32_t used;
+
+    if (!batch) return -EINVAL;
+    if (batch->request_magic != VMEM_BATCH_REQUEST_MAGIC) return -EINVAL;
+
+    // 先写回执魔数，用户态据此判断当前加载的内核模块是否支持批量读。
+    batch->ack_magic = VMEM_BATCH_ACK_MAGIC;
+
+    count = batch->item_count;
+    used = batch->data_used;
+    if (count == 0 || count > VMEM_BATCH_MAX_ITEMS || used > VMEM_BATCH_DATA_SIZE) return -EINVAL;
+
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        struct vmem_batch_item item = batch->items[i];
+
+        if (item.size == 0 || item.data_offset > used || item.size > used - item.data_offset)
+        {
+            batch->item_status[i] = -EINVAL;
+            continue;
+        }
+        batch->item_status[i] = virtual_memory_rw(request_op_vmem_read, pid, item.rw_addr,
+            batch->data + item.data_offset, item.size);
+    }
+    return 0;
+}
+
 #endif // VIRTUAL_MEMORY_RW_H

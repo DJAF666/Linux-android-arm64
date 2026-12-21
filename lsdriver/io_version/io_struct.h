@@ -269,6 +269,32 @@ struct virtual_memoryrw
     int size;                    // 读写的大小
 };
 
+// 批量读：一次请求携带多个独立地址的读取项，减少用户态/内核态往返次数。
+// 该结构体复用 virtual_memory 的共享内存区域（二者在 request_obj 中组成 union），
+// 不改变 request_obj 的总大小与后续字段偏移。
+#define VMEM_BATCH_MAX_ITEMS 128
+#define VMEM_BATCH_DATA_SIZE 32768
+#define VMEM_BATCH_REQUEST_MAGIC 0x42544151u
+#define VMEM_BATCH_ACK_MAGIC 0x42544141u
+
+struct vmem_batch_item
+{
+    uint64_t rw_addr;     // 目标进程虚拟地址
+    uint32_t data_offset; // 数据写入 data[] 的偏移
+    uint32_t size;        // 本项读取的字节数
+};
+
+struct vmem_batch
+{
+    uint32_t request_magic; // 用户写入 VMEM_BATCH_REQUEST_MAGIC
+    uint32_t ack_magic;     // 新内核写入 VMEM_BATCH_ACK_MAGIC，用于识别模块是否支持批量读
+    uint32_t item_count;
+    uint32_t data_used;
+    int32_t item_status[VMEM_BATCH_MAX_ITEMS]; // 每项读取结果：正数为字节数，负数为错误码
+    struct vmem_batch_item items[VMEM_BATCH_MAX_ITEMS];
+    uint8_t data[VMEM_BATCH_DATA_SIZE];
+};
+
 enum request_op
 {
     request_op_none,       // 空调用
@@ -308,6 +334,8 @@ enum request_op
     request_op_env_get_params, // 获取指定task环境参数
 
     request_op_kernel_exit, // 内核线程退出
+
+    request_op_vmem_read_batch, // 批量读取多段内存（一次请求完成）
 };
 
 // 将在队列中使用的请求实例结构体
@@ -345,8 +373,12 @@ struct request_obj
 
     // 虚拟内存读写信息
     struct virtual_memoryrw vmemrw_info;
-    // 虚拟内存信息
-    struct virtual_memory vmem_info;
+    // 虚拟内存信息 / 批量读请求共用同一块共享内存区域
+    union
+    {
+        struct virtual_memory vmem_info;
+        struct vmem_batch vmem_batch;
+    };
     // 虚拟触摸信息
     struct virtual_input vinput_info;
     // 虚拟陀螺仪信息
